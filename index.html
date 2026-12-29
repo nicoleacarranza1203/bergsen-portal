@@ -144,18 +144,12 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#0f3460;}
       <h1>⚙️ Bergsen Portal</h1>
       <p id="auth-sub">Operations Platform</p>
     </div>
-    <div id="setup-view" style="display:none;">
-      <div class="auth-field"><label>Create team password</label><input type="password" id="setup-pass" placeholder="Min 6 characters"></div>
-      <div class="auth-field"><label>Confirm password</label><input type="password" id="setup-confirm"></div>
-      <button class="auth-btn" id="setup-btn">Create Portal</button>
-      <div class="auth-err" id="setup-err"></div>
-    </div>
     <div id="login-view" style="display:none;">
       <div class="auth-field"><label>Password</label><input type="password" id="login-pass" placeholder="Enter team password"></div>
       <button class="auth-btn" id="login-btn">Sign In</button>
       <div class="auth-err" id="login-err"></div>
     </div>
-    <p class="auth-note" id="auth-note"></p>
+    <p class="auth-note" id="auth-note">This browser stays signed in until you press Sign out.</p>
   </div>
 </div>
 
@@ -453,6 +447,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#0f3460;}
           <div id="rx-msg" style="font-size:12px;margin-top:6px;color:#065F46;min-height:14px;"></div>
         </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+            <div><label class="fl">Current password</label><input type="password" id="cur-pass" style="max-width:180px;"></div>
             <div><label class="fl">New password</label><input type="password" id="new-pass" style="max-width:180px;"></div>
             <div><label class="fl">Confirm</label><input type="password" id="confirm-pass" style="max-width:180px;"></div>
             <button class="btn btn-primary" id="btn-change-pass">Update</button>
@@ -487,6 +482,8 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#0f3460;}
 import{initializeApp}from"https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
 import{getFirestore,collection,doc,addDoc,updateDoc,deleteDoc,onSnapshot,query,orderBy,writeBatch,getDoc,setDoc,runTransaction}from"https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
+import{getAuth,onAuthStateChanged,signInWithEmailAndPassword,signOut,updatePassword}from"https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+
 const firebaseConfig={
   apiKey:"AIzaSyDdSa9Qw290Dc1vmwziRRwmJCc3c5yg5ns",
   authDomain:"bergsen-portal.firebaseapp.com",
@@ -513,10 +510,14 @@ const sawApp=initializeApp({
   appId:"1:726399374142:web:4def0b279e5c90c331126f"
 },'saw');
 const sawDb=getFirestore(sawApp);
+// The team shares one Firebase account, created with the same password in both projects.
+// The database rules (firestore.rules) only accept this account, so the address must match there.
+const TEAM_EMAIL='portal-team@bergsen.com';
+const auth=getAuth(fbApp),sawAuth=getAuth(sawApp);
 
 // STATE
 let orders=[],shipments=[],deliveries=[],tasks=[];
-let settings={passwordHash:null,warehouseAddress:'',routeXLUser:'',routeXLPass:'',customers:[],sps:[
+let settings={warehouseAddress:'',routeXLUser:'',routeXLPass:'',customers:[],sps:[
   {init:'NC',email:'nicolec@bergsen.com'},{init:'HM',email:'hollim@bergsen.com'},
   {init:'MT',email:'miket@bergsen.com'},{init:'TD',email:'tomd@bergsen.com'},
   {init:'MR',email:'mrim@bergsen.com'},{init:'IC',email:'israelc@bergsen.com'},
@@ -530,7 +531,6 @@ let cutLines=[],cutLineCounter=0;
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function uid(){return'o'+Date.now()+Math.floor(Math.random()*999);}
 function toast(msg,col='#065F46'){const t=document.createElement('div');t.className='toast';t.style.background=col;t.textContent=msg;document.body.appendChild(t);setTimeout(()=>t.remove(),3000);}
-function hashPass(p){let h=0;for(let i=0;i<p.length;i++){h=((h<<5)-h)+p.charCodeAt(i);h|=0;}return h.toString(36);}
 function fmtDate(d){if(!d)return'—';const dt=new Date(d.includes('-')?d+'T00:00:00':d);return isNaN(dt)?d:dt.toLocaleDateString([],{month:'numeric',day:'numeric',year:'2-digit'});}
 function isOverdue(s){return s&&new Date(s+'T00:00:00')<new Date(new Date().toDateString());}
 function riskBadge(r){if(!r)return'';const c=r==='High'?'b-risk-high':r==='Medium'?'b-risk-med':'b-risk-low';return`<span class="badge ${c}">${r}</span>`;}
@@ -543,42 +543,50 @@ function closeModal(){document.getElementById('modal-overlay').style.display='no
 async function saveSettings(){try{const{groups,emailUrl,reminders,...rest}=settings;await setDoc(settingsRef,rest,{merge:true});}catch(e){console.error(e);}}
 
 // AUTH
-async function loadSettings(){try{const s=await getDoc(settingsRef);if(s.exists())settings={...settings,...s.data()};}catch(e){}}
-async function init(){
-  await loadSettings();
-  if(settings.passwordHash){
-    document.getElementById('login-view').style.display='block';
-    document.getElementById('auth-sub').textContent='Sign in to continue';
-  } else {
-    document.getElementById('setup-view').style.display='block';
-    document.getElementById('auth-sub').textContent='First time setup';
-    document.getElementById('auth-note').textContent='Create a shared password for your team.';
-  }
+async function loadSettings(){const s=await getDoc(settingsRef);if(s.exists())settings={...settings,...s.data()};}
+function signInError(e){
+  if(['auth/invalid-credential','auth/wrong-password','auth/user-not-found'].includes(e.code))return'Incorrect password.';
+  if(e.code==='auth/too-many-requests')return'Too many tries. Wait a few minutes and try again.';
+  if(e.code==='auth/network-request-failed')return'No connection. Check your internet and try again.';
+  return'Could not sign in: '+e.message;
+}
+let portalOpen=false;
+function init(){
+  onAuthStateChanged(auth,async user=>{
+    // A reload drops the signed-out person's data and live updates
+    if(!user&&portalOpen){location.reload();return;}
+    if(!user){
+      document.getElementById('login-view').style.display='block';
+      document.getElementById('auth-sub').textContent='Sign in to continue';
+      return;
+    }
+    // Never open with default settings: saving them would overwrite the team's
+    try{await loadSettings();}
+    catch(e){
+      console.error(e);
+      document.getElementById('login-view').style.display='block';
+      document.getElementById('login-err').textContent='Signed in, but the Portal data could not be loaded: '+e.message;
+      return;
+    }
+    portalOpen=true;showPortal();
+  });
 }
 
-document.getElementById('setup-btn').onclick=async()=>{
-  const p=document.getElementById('setup-pass').value;
-  const c=document.getElementById('setup-confirm').value;
-  const err=document.getElementById('setup-err');
-  if(p.length<6){err.textContent='Min 6 characters.';return;}
-  if(p!==c){err.textContent='Passwords do not match.';return;}
-  settings.passwordHash=hashPass(p);
-  await saveSettings();
-  showPortal();
-};
-document.getElementById('login-btn').onclick=()=>{
+document.getElementById('login-btn').onclick=async()=>{
   const p=document.getElementById('login-pass').value;
-  const err=document.getElementById('login-err');
-  if(hashPass(p)===settings.passwordHash){showPortal();}
-  else{err.textContent='Incorrect password.';}
+  const err=document.getElementById('login-err'),btn=document.getElementById('login-btn');
+  if(!p){err.textContent='Enter the team password.';return;}
+  btn.disabled=true;err.textContent='';
+  try{
+    // Saw first, because signing in to the Portal opens it
+    await signInWithEmailAndPassword(sawAuth,TEAM_EMAIL,p).catch(e=>console.error('Saw dashboard sign-in failed:',e));
+    await signInWithEmailAndPassword(auth,TEAM_EMAIL,p);
+    document.getElementById('login-pass').value='';
+  }catch(e){console.error(e);err.textContent=signInError(e);}
+  finally{btn.disabled=false;}
 };
 document.getElementById('login-pass').addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('login-btn').click();});
-document.getElementById('btn-logout').onclick=()=>{
-  document.getElementById('portal').classList.remove('active');
-  document.getElementById('auth-screen').style.display='flex';
-  document.getElementById('login-pass').value='';
-  document.getElementById('login-err').textContent='';
-};
+document.getElementById('btn-logout').onclick=async()=>{await signOut(sawAuth);await signOut(auth);};
 
 function showPortal(){
   document.getElementById('auth-screen').style.display='none';
@@ -789,7 +797,7 @@ P.completeCuttingTask=async function(taskDocId){
     batch.update(taskRef,{complete:true,completedAt:now});
     await batch.commit();
     toast(`Order ${o.so} sent to the saw dashboard!`);closeModal();
-  }catch(err){msg.textContent='Not completed, please try again. Error: '+err.message;console.error(err);}
+  }catch(err){msg.textContent=err.code==='permission-denied'?'Not completed: the saw dashboard did not accept this sign-in. Sign out, sign in again and retry.':'Not completed, please try again. Error: '+err.message;console.error(err);}
   finally{btn.disabled=false;}
 };
 
@@ -2155,12 +2163,23 @@ async function addTruck(){
   settings.trucks.push(t);await saveSettings();document.getElementById('new-truck').value='';populateDropdowns();toast('Truck added!');
 }
 async function changePass(){
-  const np=document.getElementById('new-pass').value;const cp=document.getElementById('confirm-pass').value;
-  const msg=document.getElementById('pass-msg');
-  if(np.length<6){msg.style.color='#991B1B';msg.textContent='Min 6 chars.';return;}
-  if(np!==cp){msg.style.color='#991B1B';msg.textContent='No match.';return;}
-  settings.passwordHash=hashPass(np);await saveSettings();
-  msg.style.color='#065F46';msg.textContent='Updated!';setTimeout(()=>msg.textContent='',2000);
+  const val=id=>document.getElementById(id).value;
+  const cur=val('cur-pass'),np=val('new-pass'),msg=document.getElementById('pass-msg'),btn=document.getElementById('btn-change-pass');
+  const fail=t=>{msg.style.color='#991B1B';msg.textContent=t;};
+  if(np.length<12)return fail('Use at least 12 characters. Anyone on the internet can try to guess this password.');
+  if(np!==val('confirm-pass'))return fail('No match.');
+  btn.disabled=true;msg.textContent='';
+  try{
+    // Firebase wants a fresh sign-in before a password change; this also checks the current password in both projects
+    await signInWithEmailAndPassword(auth,TEAM_EMAIL,cur);
+    await signInWithEmailAndPassword(sawAuth,TEAM_EMAIL,cur);
+    await updatePassword(sawAuth.currentUser,np);
+    try{await updatePassword(auth.currentUser,np);}
+    catch(e){await updatePassword(sawAuth.currentUser,cur);throw e;} // keep both projects on the same password
+    ['cur-pass','new-pass','confirm-pass'].forEach(id=>document.getElementById(id).value='');
+    msg.style.color='#065F46';msg.textContent='Updated for the Portal and the saw dashboard. Everyone else signs in again with the new password. Also change PORTAL_PASSWORD in the email script, or reminders will stop.';
+  }catch(e){console.error(e);fail(['auth/invalid-credential','auth/wrong-password'].includes(e.code)?'The current password is not right.':'Not changed: '+e.message);}
+  finally{btn.disabled=false;}
 }
 
 // Expose P globally for inline handlers
