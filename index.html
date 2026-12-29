@@ -5,6 +5,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Bergsen Portal</title>
+<script>window.gm_authFailure=()=>{window.mapsBlocked=true;};</script>
 <script async defer src="https://maps.googleapis.com/maps/api/js?key=AIzaSyAav7nvKb66DTyNqcbl4HK0JmJ9PCrKBKU&libraries=places,geocoding"></script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;}
@@ -1288,8 +1289,11 @@ P.saveEditDelivery=async(docId)=>{
   const truck=document.getElementById('ed-truck').value;
   const customer=document.getElementById('ed-customer').value.trim();
   const address=document.getElementById('ed-address').value.trim();
+  const old=deliveries.find(d=>d.docId===docId)||{};
   await updateDoc(doc(db,'deliveries',docId),{
     truck,
+    // A stop moved to another truck or day loses its place in the old route
+    ...(old.truck!==truck||old.date!==document.getElementById('ed-date').value?{stopOrder:null}:{}),
     date:document.getElementById('ed-date').value,
     customer,
     city:document.getElementById('ed-city').value.trim(),
@@ -1324,8 +1328,10 @@ P.selectCalDay=function(dateStr){
   if(!dayDels.length)P.addDelivery(dateStr);
 };
 
+// Auto-routed stops keep their driving order; anything added afterwards goes last
+const byStopOrder=(a,b)=>(a.stopOrder||Infinity)===(b.stopOrder||Infinity)?0:(a.stopOrder||Infinity)-(b.stopOrder||Infinity);
 P.renderDaySummary=function(dateStr){
-  const dayDels=deliveries.filter(d=>d.date===dateStr);
+  const dayDels=deliveries.filter(d=>d.date===dateStr).sort(byStopOrder);
   const summary=document.getElementById('cal-day-summary');
   if(!dayDels.length){summary.style.display='none';return;}
   const unassigned=dayDels.filter(d=>d.truck==='Unassigned');
@@ -1447,7 +1453,7 @@ P.clearDeliveryAddr=async function(docId,dateStr){
 };
 
 P.exportDay=async function(dateStr){
-  const dayDels=deliveries.filter(d=>d.date===dateStr);
+  const dayDels=deliveries.filter(d=>d.date===dateStr).sort(byStopOrder);
   if(!dayDels.length){toast('No deliveries for this date','#991B1B');return;}
   const unassigned=dayDels.filter(d=>d.truck==='Unassigned');
   if(unassigned.length>0){toast(`${unassigned.length} deliveries still unassigned!`,'#991B1B');return;}
@@ -1677,10 +1683,12 @@ P.suggestAddress=function(custFieldId,addrFieldId){
 const MAPS_KEY='AIzaSyAav7nvKb66DTyNqcbl4HK0JmJ9PCrKBKU';
 const WAREHOUSE_LAT=33.93665410552897;
 const WAREHOUSE_LNG=-118.07065790350524;
+const MAPS_BLOCKED_MSG="Google Maps is refusing this website, so addresses can't be looked up. The Portal's address needs to be allowed on its Google Maps key.";
 
 async function geocodeAddress(address){
   return new Promise((resolve)=>{
     // Timeout after 5 seconds
+    if(window.mapsBlocked){resolve(null);return;}
     const timer=setTimeout(()=>{
       console.warn('Geocode timed out for:',address);
       resolve(null);
@@ -1701,6 +1709,7 @@ async function geocodeAddress(address){
           resolve(out);
         } else {
           console.warn('Geocode failed:',status,'for:',address);
+          if(status==='REQUEST_DENIED')window.mapsBlocked=true;
           resolve(null);
         }
       });
@@ -1727,7 +1736,7 @@ P.geocodeCustomer=async function(i){
     toast(`✓ ${c.name} geocoded!`);
     P.renderAddressBook();
   } else {
-    toast('Geocoding failed — check the address','#991B1B');
+    toast(window.mapsBlocked?MAPS_BLOCKED_MSG:'Geocoding failed — check the address','#991B1B');
   }
 };
 
@@ -1772,7 +1781,11 @@ function balanceClusters(clusters){
         const wi=clusters[i].reduce((a,s)=>a+Number(s.weight||0),0);
         const wj=clusters[j].reduce((a,s)=>a+Number(s.weight||0),0);
         if(clusters[i].length>targetStops+1&&clusters[j].length<targetStops){
-          clusters[j].push(clusters[i].pop());
+          const at=clusters[j].length?clusters[j]:clusters[i];
+          const c={lat:at.reduce((a,s)=>a+s.lat,0)/at.length,lng:at.reduce((a,s)=>a+s.lng,0)/at.length};
+          const near=clusters[i].reduce((a,s)=>stopDist(s,c)<stopDist(a,c)?s:a);
+          clusters[i].splice(clusters[i].indexOf(near),1);
+          clusters[j].push(near);
         }
       }
     }
@@ -1781,32 +1794,52 @@ function balanceClusters(clusters){
 }
 
 // ── ROUTEXL OPTIMIZATION ──────────────────────────────────
+// Straight-line distance, with longitude scaled to match latitude around here
+function stopDist(a,b){return Math.hypot(a.lat-b.lat,(a.lng-b.lng)*Math.cos(a.lat*Math.PI/180));}
+
+// Driving order without RouteXL: nearest stop first, then reverse sections while that shortens the round trip
+function orderStopsLocally(stops){
+  const wh={lat:WAREHOUSE_LAT,lng:WAREHOUSE_LNG};
+  const left=[...stops],route=[];
+  let at=wh;
+  while(left.length){
+    const next=left.reduce((a,s)=>stopDist(at,s)<stopDist(at,a)?s:a);
+    left.splice(left.indexOf(next),1);route.push(next);at=next;
+  }
+  let improved=true;
+  while(improved){
+    improved=false;
+    for(let i=0;i<route.length-1;i++)for(let j=i+1;j<route.length;j++){
+      const before=route[i-1]||wh,after=route[j+1]||wh;
+      if(stopDist(before,route[j])+stopDist(route[i],after)<stopDist(before,route[i])+stopDist(route[j],after)-1e-9){
+        route.splice(i,j-i+1,...route.slice(i,j+1).reverse());improved=true;
+      }
+    }
+  }
+  return route;
+}
+
+const RX_ERRORS={401:'RouteXL did not accept the username or password in Settings (use the username, not the email)',403:'too many stops for your RouteXL plan',429:'RouteXL is busy with another route'};
 async function optimizeWithRouteXL(stops,rxUser,rxPass){
-  // Build locations object for RouteXL
-  const locations={};
-  // Add warehouse as start
-  locations['0']={name:'Warehouse',lat:WAREHOUSE_LAT,lng:WAREHOUSE_LNG};
-  stops.forEach((s,i)=>{
-    locations[String(i+1)]={name:s.customer||s.so,lat:s.lat,lng:s.lng};
-  });
+  // RouteXL starts at the first location and ends at the last, so the warehouse goes in twice.
+  // Stops are named by position, because two deliveries can share a customer.
+  const wh={lat:WAREHOUSE_LAT,lng:WAREHOUSE_LNG};
+  const locations=[{address:'start',...wh},...stops.map((s,i)=>({address:'stop-'+i,lat:s.lat,lng:s.lng})),{address:'end',...wh}];
+  let error='RouteXL could not be reached';
   try{
-    const creds=btoa(`${rxUser}:${rxPass}`);
     const res=await fetch('https://api.routexl.com/tour',{
       method:'POST',
-      headers:{'Authorization':`Basic ${creds}`,'Content-Type':'application/x-www-form-urlencoded'},
+      headers:{'Authorization':`Basic ${btoa(`${rxUser}:${rxPass}`)}`,'Content-Type':'application/x-www-form-urlencoded'},
       body:`locations=${encodeURIComponent(JSON.stringify(locations))}`
     });
-    const data=await res.json();
-    if(data.route){
-      // Reorder stops based on RouteXL response (skip index 0 = warehouse)
-      const order=Object.values(data.route).map(r=>r.name).filter(n=>n!=='Warehouse');
-      const ordered=order.map(name=>stops.find(s=>(s.customer||s.so)===name)||stops.find(s=>s.so===name)).filter(Boolean);
-      // Add any stops not returned by RouteXL at end
-      const missing=stops.filter(s=>!ordered.includes(s));
-      return{orderedStops:[...ordered,...missing],success:true};
+    error=RX_ERRORS[res.status]||`RouteXL did not return a route (code ${res.status})`;
+    if(res.status===200){
+      const data=await res.json();
+      const ordered=Object.values(data.route||{}).map(r=>/^stop-(\d+)$/.exec(r.name)).filter(Boolean).map(m=>stops[m[1]]);
+      if(new Set(ordered).size===stops.length&&ordered.length===stops.length)return{orderedStops:ordered,error:''};
     }
   }catch(e){console.error('RouteXL failed:',e);}
-  return{orderedStops:stops,success:false};
+  return{orderedStops:orderStopsLocally(stops),error};
 }
 // ── END ROUTING ───────────────────────────────────────────
 P.saveRXCreds=async function(){
@@ -1828,7 +1861,7 @@ P.showAutoRoute=async function(dateStr){
   panel.innerHTML=`<div class="form-card">
     <div style="font-size:14px;font-weight:600;margin-bottom:4px;">🗺 Auto-Route — ${fmtd}</div>
     <div style="font-size:13px;color:#666;margin-bottom:4px;">${allDels.length} deliveries · Geocoding and clustering stops...</div>
-    ${!hasRouteXL?`<div style="font-size:12px;color:#B45309;margin-bottom:10px;">⚠ No RouteXL credentials — using geographic clustering only. Add credentials in Settings for optimized driving order.</div>`:''}
+    ${!hasRouteXL?`<div style="font-size:12px;color:#B45309;margin-bottom:10px;">No RouteXL credentials. The Portal will work out the driving order itself. Add credentials in Settings to use road distances.</div>`:''}
     <div id="ar-progress" style="font-size:12px;color:#1E40AF;">⟳ Starting...</div>
   </div>`;
 
@@ -1841,43 +1874,46 @@ P.showAutoRoute=async function(dateStr){
     const d=allDels[idx];
     progress.textContent=`⟳ Geocoding stop ${idx+1} of ${allDels.length}: ${d.customer||d.so}...`;
     let lat=null,lng=null;
-    // Try address book first
-    const coords=findCustomerCoords(d.customer);
-    if(coords){lat=coords.lat;lng=coords.lng;}
-    else if(d.address||d.city){
-      const addr=d.address||(d.city+', CA');
-      const geo=await geocodeAddress(addr);
+    // The address book location only applies if this delivery goes to that same address
+    const known=findCustomer(d.customer);
+    const sameAddr=known&&(!d.address||d.address.trim().toLowerCase()===known.address.trim().toLowerCase());
+    if(sameAddr&&known.lat){lat=known.lat;lng=known.lng;}
+    else{
+      const addr=d.address||known?.address||(d.city?d.city+', CA':'');
+      const geo=addr?await geocodeAddress(addr):null;
       if(geo){
         lat=geo.lat;lng=geo.lng;
-        // Save to address book automatically
-        if(d.customer&&!(settings.customers||[]).find(c=>c.name.toLowerCase()===d.customer.toLowerCase())){
+        // Remember full addresses so they aren't looked up again
+        if(sameAddr){Object.assign(known,{lat,lng,formattedAddress:geo.formattedAddress});await saveSettings();}
+        else if(!known&&d.customer&&d.address){
           if(!settings.customers)settings.customers=[];
-          settings.customers.push({name:d.customer,address:addr,lat:geo.lat,lng:geo.lng,formattedAddress:geo.formattedAddress});
+          settings.customers.push({name:d.customer,address:addr,lat,lng,formattedAddress:geo.formattedAddress});
           await saveSettings();
         }
       }
     }
-    // If still no coords, use warehouse as fallback
-    if(!lat||!lng){lat=WAREHOUSE_LAT;lng=WAREHOUSE_LNG;}
-    enriched.push({...d,lat,lng,hasCoords:!!(lat&&lng&&!(lat===WAREHOUSE_LAT&&lng===WAREHOUSE_LNG))});
+    enriched.push({...d,lat,lng});
   }
 
-  const missingCoords=enriched.filter(d=>!d.hasCoords).length;
-  if(missingCoords>0){
-    progress.innerHTML=`<span style="color:#B45309;">⚠ ${missingCoords} stop${missingCoords>1?'s':''} could not be geocoded — using approximate location. Add full addresses to the address book for better accuracy.</span>`;
-    await new Promise(r=>setTimeout(r,2000));
+  // Stops with no location can't be routed, so they are listed and left as they are
+  const located=enriched.filter(d=>d.lat),missing=enriched.filter(d=>!d.lat);
+  const missingHtml=missing.length?`<div style="font-size:12px;color:#B45309;margin-bottom:12px;padding:8px 12px;background:#FFF7ED;border-radius:6px;">⚠ ${missing.length} stop${missing.length>1?'s':''} could not be located and won't be routed: ${missing.map(d=>esc(d.customer||d.so)).join(', ')}. ${window.mapsBlocked?MAPS_BLOCKED_MSG:'Check the address on each one, then run Auto-Route again.'}</div>`:'';
+  if(!located.length){
+    panel.innerHTML=`<div class="form-card"><div style="font-size:14px;font-weight:600;margin-bottom:8px;">🗺 Auto-Route — ${fmtd}</div>${missingHtml}<button class="btn" onclick="document.getElementById('auto-route-panel').style.display='none'">Close</button></div>`;
+    return;
   }
 
   // Step 2 — Show truck count selector
   const truckCount=settings.trucks.length;
   panel.innerHTML=`<div class="form-card">
     <div style="font-size:14px;font-weight:600;margin-bottom:4px;">🗺 Auto-Route — ${fmtd}</div>
-    <div style="font-size:13px;color:#666;margin-bottom:16px;">${allDels.length} stops ready to optimize</div>
+    <div style="font-size:13px;color:#666;margin-bottom:16px;">${located.length} stop${located.length!==1?'s':''} ready to route</div>
+    ${missingHtml}
     <div style="margin-bottom:16px;">
       <label class="fl">How many trucks today?</label>
       <div style="display:flex;gap:8px;margin-top:6px;">
         ${settings.trucks.slice(0,3).map((t,i)=>`
-          <button class="btn ${i===0?'btn-primary':''}" id="ar-truck-btn-${i+1}" onclick="P.setARTrucks(${i+1},${allDels.length})"
+          <button class="btn ${i===0?'btn-primary':''}" id="ar-truck-btn-${i+1}" onclick="P.setARTrucks(${i+1})"
             style="font-size:13px;min-width:60px;">
             ${i+1} ${i===0?'Truck':'Trucks'}
           </button>`).join('')}
@@ -1885,19 +1921,19 @@ P.showAutoRoute=async function(dateStr){
     </div>
     <div id="ar-split-preview" style="margin-top:8px;"></div>
     <div id="ar-action-row" style="display:none;margin-top:14px;display:flex;gap:10px;">
-      <button class="btn" style="background:#6B21A8;color:#fff;border-color:#6B21A8;font-size:13px;" id="ar-optimize-btn">⟳ Optimize with RouteXL</button>
+      <button class="btn" style="background:#6B21A8;color:#fff;border-color:#6B21A8;font-size:13px;" id="ar-optimize-btn">⟳ Create routes</button>
       <button class="btn" onclick="document.getElementById('auto-route-panel').style.display='none'">Cancel</button>
     </div>
     <div id="ar-result" style="margin-top:12px;"></div>
   </div>`;
 
   // Store enriched stops for use in optimize step
-  window._arStops=enriched;
+  window._arStops=located;
   window._arDate=dateStr;
-  P.setARTrucks(Math.min(allDels.length,truckCount),allDels.length);
+  P.setARTrucks(Math.min(located.length,truckCount,3));
 };
 
-P.setARTrucks=function(n,total){
+P.setARTrucks=function(n){
   // Update button styles
   for(let i=1;i<=3;i++){
     const btn=document.getElementById(`ar-truck-btn-${i}`);
@@ -1907,7 +1943,6 @@ P.setARTrucks=function(n,total){
   const preview=document.getElementById('ar-split-preview');
   if(!preview)return;
   const stops=window._arStops||[];
-  const perTruck=Math.ceil(stops.length/n);
   const trucks=settings.trucks.slice(0,n);
   const colors=['#DBEAFE','#D1FAE5','#FEF3C7'];
   const textColors=['#1E40AF','#065F46','#92400E'];
@@ -1917,7 +1952,7 @@ P.setARTrucks=function(n,total){
         🚛 ${t}: ~${Math.ceil(stops.length/n)} stops
       </div>`).join('')}
   </div>
-  <p style="font-size:12px;color:#666;margin-top:8px;">RouteXL will cluster stops geographically and optimize driving order per truck.</p>`;
+  <p style="font-size:12px;color:#666;margin-top:8px;">Stops are grouped by area, then put in driving order for each truck, starting and ending at the warehouse.</p>`;
   document.getElementById('ar-action-row').style.display='flex';
   document.getElementById('ar-optimize-btn').onclick=()=>P.runAutoRoute();
 };
@@ -1933,7 +1968,7 @@ P.runAutoRoute=async function(){
   const hasRouteXL=!!(settings.routeXLUser&&settings.routeXLPass);
   // Step 1: K-means cluster by geography + weight
   const clusters=kMeansCluster(stops,n);
-  result.innerHTML=`<div style="font-size:12px;color:#1E40AF;">⟳ ${hasRouteXL?'Sending to RouteXL...':'Clustering stops geographically...'}</div>`;
+  result.innerHTML=`<div style="font-size:12px;color:#1E40AF;">⟳ ${hasRouteXL?'Sending to RouteXL...':'Creating routes...'}</div>`;
   const truckNames=settings.trucks.slice(0,n);
   const optimizedClusters=[];
   for(let i=0;i<clusters.length;i++){
@@ -1942,16 +1977,19 @@ P.runAutoRoute=async function(){
     if(hasRouteXL){
       result.innerHTML=`<div style="font-size:12px;color:#1E40AF;">⟳ Optimizing ${truckNames[i]}'s route (${cluster.length} stops)...</div>`;
       const opt=await optimizeWithRouteXL(cluster,settings.routeXLUser,settings.routeXLPass);
-      optimizedClusters.push({truck:truckNames[i],stops:opt.orderedStops,success:opt.success});
+      optimizedClusters.push({truck:truckNames[i],stops:opt.orderedStops,error:opt.error});
     } else {
-      optimizedClusters.push({truck:truckNames[i],stops:cluster,success:false});
+      optimizedClusters.push({truck:truckNames[i],stops:orderStopsLocally(cluster),error:''});
     }
   }
   const colors=['#DBEAFE','#D1FAE5','#FEF3C7'];
   const textColors=['#1E40AF','#065F46','#92400E'];
+  const note=t=>`<div style="font-size:12px;color:#B45309;margin-bottom:10px;padding:8px 12px;background:#FFF7ED;border-radius:6px;">${t}</div>`;
+  window._arRoutes=optimizedClusters.map(c=>({truck:c.truck,docIds:c.stops.map(s=>s.docId)}));
   result.innerHTML=`
-    <div style="font-weight:600;font-size:14px;margin-bottom:12px;">✓ Routes clustered — review and confirm</div>
-    ${!hasRouteXL?`<div style="font-size:12px;color:#B45309;margin-bottom:10px;padding:8px 12px;background:#FFF7ED;border-radius:6px;">Stops split by geography. Add RouteXL credentials in Settings for optimized driving order within each route.</div>`:''}
+    <div style="font-weight:600;font-size:14px;margin-bottom:12px;">✓ Routes created — review and confirm</div>
+    ${!hasRouteXL?note('Driving order is based on straight-line distance. Add RouteXL credentials in Settings to use road distances.'):''}
+    ${optimizedClusters.filter(c=>c.error).map(c=>note(`${esc(c.truck)}: ${esc(c.error)}, so the Portal worked out this order from straight-line distance.`)).join('')}
     ${optimizedClusters.map((c,i)=>{
       const mapsLink=buildGoogleMapsLink(`${WAREHOUSE_LAT},${WAREHOUSE_LNG}`,c.stops);
       const totalWeight=c.stops.reduce((a,s)=>a+Number(s.weight||0),0);
@@ -1961,30 +1999,31 @@ P.runAutoRoute=async function(){
           <a href="${mapsLink}" target="_blank" style="font-size:11px;color:${textColors[i]};font-weight:500;background:rgba(0,0,0,0.08);padding:4px 10px;border-radius:4px;text-decoration:none;">📍 Preview in Maps</a>
         </div>
         <div style="font-size:12px;color:${textColors[i]};line-height:1.8;">
-          ${c.stops.map((s,j)=>`<span style="margin-right:10px;">${j+1}. ${s.customer||s.so} (${s.city||''})</span>`).join('')}
+          ${c.stops.map((s,j)=>`<span style="margin-right:10px;">${j+1}. ${esc(s.customer||s.so)}${s.city?` (${esc(s.city)})`:''}</span>`).join('')}
         </div>
       </div>`;
     }).join('')}
     <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;">
-      <button class="btn btn-success" onclick="P.confirmAutoRoute(${JSON.stringify(optimizedClusters.map(c=>({truck:c.truck,docIds:c.stops.map(s=>s.docId)})))})">✓ Confirm & Assign Trucks</button>
+      <button class="btn btn-success" onclick="P.confirmAutoRoute()">✓ Confirm & Assign Trucks</button>
       <button class="btn" onclick="P.runAutoRoute()">⟳ Re-cluster</button>
       <button class="btn" onclick="document.getElementById('auto-route-panel').style.display='none'">Cancel</button>
     </div>`;
-  btn.textContent='⟳ Optimize';btn.disabled=false;
+  btn.textContent='⟳ Create routes';btn.disabled=false;
 };
 
-P.confirmAutoRoute=async function(assignments){
+P.confirmAutoRoute=async function(){
+  const assignments=window._arRoutes||[];
   try{
     const batch=writeBatch(db);
     assignments.forEach(a=>{
-      a.docIds.forEach(docId=>{
-        batch.update(doc(db,'deliveries',docId),{truck:a.truck,status:'Scheduled'});
+      a.docIds.forEach((docId,i)=>{
+        batch.update(doc(db,'deliveries',docId),{truck:a.truck,status:'Scheduled',stopOrder:i+1});
       });
     });
     await batch.commit();
     document.getElementById('auto-route-panel').style.display='none';
     toast(`✓ Routes assigned to ${assignments.map(a=>a.truck).join(', ')}!`);
-    renderCal();
+    renderCal();P.renderDaySummary(window._arDate);
   }catch(e){toast('Error assigning trucks: '+e.message,'#991B1B');}
 };
 
@@ -2038,7 +2077,8 @@ P.geocodeAll=async function(){
     P.renderAddressBook();
   }
   await saveSettings();
-  toast(`✓ Geocoded ${count} of ${missing.length} customers!`);
+  if(window.mapsBlocked)toast(MAPS_BLOCKED_MSG,'#991B1B');
+  else toast(`✓ Geocoded ${count} of ${missing.length} customers!`);
   P.renderAddressBook();
 };
 
@@ -2048,17 +2088,12 @@ P.removeCustomer=async function(i){
 };
 
 
-function findCustomerAddress(name){
+function findCustomer(name){
   if(!name||!settings.customers)return null;
-  const m=settings.customers.find(c=>c.name.toLowerCase()===name.toLowerCase()||name.toLowerCase().includes(c.name.toLowerCase()));
-  return m?m.address:null;
+  const n=name.toLowerCase();
+  return settings.customers.find(c=>c.name.toLowerCase()===n)||settings.customers.find(c=>n.includes(c.name.toLowerCase()))||null;
 }
-
-function findCustomerCoords(name){
-  if(!name||!settings.customers)return null;
-  const m=settings.customers.find(c=>c.name.toLowerCase()===name.toLowerCase()||name.toLowerCase().includes(c.name.toLowerCase()));
-  return m&&m.lat?{lat:m.lat,lng:m.lng}:null;
-}
+function findCustomerAddress(name){return findCustomer(name)?.address||null;}
 
 // SETTINGS
 function renderSettingsLists(){
