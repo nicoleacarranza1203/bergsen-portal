@@ -6,9 +6,11 @@
  * 2. Replace everything in the editor with this file, then save.
  * 3. Choose Deploy > New deployment > Web app. Set "Execute as" to Me and "Who has access" to Anyone, then Deploy and allow access.
  * 4. Copy the web app URL into the Portal under Settings > Email alerts, and press Send test.
- * 5. Back in the editor, pick setupReminders in the function list at the top, press Run, and allow access.
+ * 5. Open Project Settings (the gear on the left). Under Script Properties add PORTAL_PASSWORD with the Portal's team password.
+ * 6. Back in the editor, pick setupReminders in the function list at the top, press Run, and allow access.
  *
- * Already set up without reminders? Do steps 2 and 5 only. The web app URL stays the same.
+ * Already set up? Do steps 2, 5 and 6 only. The web app URL stays the same.
+ * When the team password changes, change PORTAL_PASSWORD too.
  *
  * Reminder hours are set in the Portal under Settings > Email alerts.
  */
@@ -21,6 +23,9 @@ const TIME_ZONE = 'America/Los_Angeles'; // reminder hours are in this time zone
 const REMINDER_MINUTES = 30;
 const RESERVED_EMAILS = 25; // reminders stop when this few of the day's emails are left, so new-task alerts still go out
 const FIRESTORE = 'https://firestore.googleapis.com/v1/projects/bergsen-portal/databases/(default)/documents';
+// The Portal's public web key and shared account, the same as in index.html
+const API_KEY = 'AIzaSyDdSa9Qw290Dc1vmwziRRwmJCc3c5yg5ns';
+const TEAM_EMAIL = 'portal-team@bergsen.com';
 
 function doPost(e) {
   try {
@@ -67,13 +72,14 @@ function setupReminders() {
 /** Sends each person one email listing the open tasks assigned to them. */
 function sendReminders() {
   const now = new Date();
-  const settings = readFields(fetchJson(FIRESTORE + '/settings/config?mask.fieldPaths=sps&mask.fieldPaths=reminders').fields);
+  const token = signIn();
+  const settings = readFields(fetchJson(FIRESTORE + '/settings/config?mask.fieldPaths=sps&mask.fieldPaths=reminders', token).fields);
   const hours = Object.assign({ on: true, start: '08:00', end: '17:00' }, settings.reminders);
   const day = Number(Utilities.formatDate(now, TIME_ZONE, 'u')); // 1 = Monday
   const time = Utilities.formatDate(now, TIME_ZONE, 'HH:mm');
   if (!hours.on || day > 5 || time < hours.start || time >= hours.end) return;
 
-  const rows = fetchJson(FIRESTORE + ':runQuery', {
+  const rows = fetchJson(FIRESTORE + ':runQuery', token, {
     structuredQuery: {
       from: [{ collectionId: 'tasks' }],
       where: { fieldFilter: { field: { fieldPath: 'complete' }, op: 'EQUAL', value: { booleanValue: false } } },
@@ -115,8 +121,23 @@ function sendReminders() {
   });
 }
 
-function fetchJson(url, body) {
-  return JSON.parse(UrlFetchApp.fetch(url, body ? { method: 'post', contentType: 'application/json', payload: JSON.stringify(body) } : {}).getContentText());
+/** Signs in to the Portal's database, which only answers the team account. */
+function signIn() {
+  const password = PropertiesService.getScriptProperties().getProperty('PORTAL_PASSWORD');
+  if (!password) throw new Error('Add PORTAL_PASSWORD under Project Settings > Script Properties.');
+  const res = UrlFetchApp.fetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=' + API_KEY, {
+    method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+    payload: JSON.stringify({ email: TEAM_EMAIL, password: password, returnSecureToken: true }),
+  });
+  const body = JSON.parse(res.getContentText());
+  if (!body.idToken) throw new Error('The Portal did not accept PORTAL_PASSWORD: ' + (body.error && body.error.message));
+  return body.idToken;
+}
+
+function fetchJson(url, token, body) {
+  const options = { headers: { Authorization: 'Bearer ' + token } };
+  if (body) Object.assign(options, { method: 'post', contentType: 'application/json', payload: JSON.stringify(body) });
+  return JSON.parse(UrlFetchApp.fetch(url, options).getContentText());
 }
 
 /** Turns Firestore's typed values into plain ones. */
