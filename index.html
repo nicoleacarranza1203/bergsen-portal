@@ -339,7 +339,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#0f3460;}
 
       <!-- TASKS -->
       <div id="page-tasks" class="page">
-        <div class="section-header"><h2>Tasks</h2><p>Assign tasks to team members — notified by email</p></div>
+        <div class="section-header"><h2>Tasks</h2><p>Assign tasks to a person or a group</p></div>
         <div style="display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap;align-items:center;">
           <input id="tk-search" placeholder="🔍 Search tasks..." style="max-width:240px;" oninput="P.renderTasks()">
           <select id="tk-filter" onchange="P.renderTasks()" style="width:auto;"><option value="open">Open tasks</option><option value="complete">Completed</option><option value="all">All tasks</option></select>
@@ -399,10 +399,27 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#0f3460;}
           <div id="sp-msg" style="font-size:12px;margin-top:6px;min-height:14px;"></div>
         </div>
         <div class="settings-sec">
-          <div class="settings-title">⚙️ Cutting task recipients</div>
-          <p style="font-size:12px;color:#666;margin-bottom:10px;">When an order is marked Cutting = Yes, a task to enter the cutting details goes to everyone checked here. Any one of them can complete it. To add someone new, add them under Salespersons & emails first.</p>
-          <div id="cut-assignee-list" style="display:flex;flex-wrap:wrap;gap:8px 18px;"></div>
-          <div id="cut-assignee-msg" style="font-size:12px;margin-top:8px;min-height:14px;"></div>
+          <div class="settings-title">👥 User groups</div>
+          <p style="font-size:12px;color:#666;margin-bottom:10px;">A task sent to a group goes to everyone in it, and any one of them can complete it. Groups marked "Gets cutting tasks" receive a task for each order with Cutting = Yes. To add someone new, add them under Salespersons & emails first.</p>
+          <div id="group-list"></div>
+          <div style="display:flex;gap:8px;margin-top:10px;">
+            <input id="new-group" placeholder="Group name" style="max-width:220px;">
+            <button class="btn btn-primary" onclick="P.addGroup()">Add Group</button>
+          </div>
+          <div id="group-msg" style="font-size:12px;margin-top:8px;min-height:14px;"></div>
+        </div>
+        <div class="settings-sec">
+          <div class="settings-title">✉️ Email alerts</div>
+          <p style="font-size:12px;color:#666;margin-bottom:10px;">New tasks are emailed to the people they're assigned to. Paste the web app URL from the email script here to turn this on, or clear it to turn it off.</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <input id="email-url" placeholder="https://script.google.com/macros/s/…/exec" style="flex:1;min-width:220px;">
+            <button class="btn btn-primary" onclick="P.saveEmailUrl()">Save</button>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+            <select id="email-test-to" style="width:auto;"></select>
+            <button class="btn" onclick="P.testEmail()">Send test</button>
+          </div>
+          <div id="email-msg" style="font-size:12px;margin-top:8px;min-height:14px;"></div>
         </div>
         <div class="settings-sec">
           <div class="settings-title">Carriers / Via options</div>
@@ -462,7 +479,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#0f3460;}
 
 <script type="module">
 import{initializeApp}from"https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-import{getFirestore,collection,doc,addDoc,updateDoc,deleteDoc,onSnapshot,query,orderBy,writeBatch,getDoc,setDoc}from"https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+import{getFirestore,collection,doc,addDoc,updateDoc,deleteDoc,onSnapshot,query,orderBy,writeBatch,getDoc,setDoc,runTransaction}from"https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
 const firebaseConfig={
   apiKey:"AIzaSyDdSa9Qw290Dc1vmwziRRwmJCc3c5yg5ns",
@@ -499,7 +516,7 @@ let settings={passwordHash:null,warehouseAddress:'',routeXLUser:'',routeXLPass:'
   {init:'MR',email:'mrim@bergsen.com'},{init:'IC',email:'israelc@bergsen.com'},
   {init:'HK',email:'hildak@bergsen.com'},{init:'DB',email:'desireeb@bergsen.com'},
   {init:'TS',email:'toms@bergsen.com'}
-],cuttingAssignees:[],carriers:['BT','UPS','FedEx','Common Carrier','Will Call'],trucks:['Gus','JC','Sergio']};
+],emailUrl:'',groups:[{id:'sales-ops',name:'Sales Operations',members:[],cutting:true,types:[]},{id:'admin',name:'Admin',members:[],cutting:false,types:['Customer paperwork','Invoice needed']}],carriers:['BT','UPS','FedEx','Common Carrier','Will Call'],trucks:['Gus','JC','Sergio']};
 let calYear=new Date().getFullYear(),calMonth=new Date().getMonth();
 let cutLines=[],cutLineCounter=0;
 
@@ -516,8 +533,8 @@ function openModal(title,body){document.getElementById('modal-title').textConten
 function closeModal(){document.getElementById('modal-overlay').style.display='none';}
 
 // SAVE SETTINGS
-// Cutting recipients are saved only by toggleCutAssignee, so a tab with older settings can't undo them
-async function saveSettings(){try{const{cuttingAssignees,...rest}=settings;await setDoc(settingsRef,rest,{merge:true});}catch(e){console.error(e);}}
+// Groups and the email URL are saved on their own, so a tab with older settings can't undo them
+async function saveSettings(){try{const{groups,emailUrl,...rest}=settings;await setDoc(settingsRef,rest,{merge:true});}catch(e){console.error(e);}}
 
 // AUTH
 async function loadSettings(){try{const s=await getDoc(settingsRef);if(s.exists())settings={...settings,...s.data()};}catch(e){}}
@@ -625,7 +642,7 @@ function populateDropdowns(){
   ['oe-sp','tk-sp-filter'].forEach(id=>{
     const el=document.getElementById(id);if(!el)return;
     const isFilter=id.includes('filter');
-    el.innerHTML=(isFilter?'<option value="">All team members</option>':'<option value="">Select...</option>')+settings.sps.map(s=>`<option value="${s.init}">${s.init}</option>`).join('');
+    el.innerHTML=(isFilter?'<option value="">All team members</option>':'<option value="">Select...</option>')+settings.sps.map(s=>`<option value="${s.init}">${s.init}</option>`).join('')+(isFilter?settings.groups.map(g=>`<option value="${g.id}">${esc(g.name)}</option>`).join(''):'');
   });
   // Via
   const via=document.getElementById('oe-via');
@@ -661,16 +678,35 @@ P.showPage=function(page){
 
 // CUTTING TASKS
 // Cutting = Y creates one task shared by the designated users. The order reaches the saw app only when the details are completed.
-const NO_CUT_ASSIGNEES='No one is set to receive cutting tasks yet. Choose people in Settings → Cutting task recipients.';
-function activeCutAssignees(){return(settings.cuttingAssignees||[]).filter(i=>settings.sps.some(s=>s.init===i));}
-// Settings load once at sign-in, so re-read the recipients in case they changed since
-async function refreshCutAssignees(){
-  try{const s=await getDoc(settingsRef);if(s.exists())settings.cuttingAssignees=s.data().cuttingAssignees||[];}catch(e){console.error(e);}
-  return activeCutAssignees();
+const NO_CUT_ASSIGNEES='No one is set to receive cutting tasks yet. Choose people in Settings → User groups.';
+function groupMembers(g){return g.members.filter(i=>settings.sps.some(s=>s.init===i));}
+// Who a task goes to: `assignees` are the people, `assignedTo` is the label shown on the task
+function assignToGroups(gs){return{groups:gs.map(g=>g.id),assignees:[...new Set(gs.flatMap(groupMembers))],assignedTo:gs.map(g=>g.name).join(', ')||'Unassigned'};}
+function cuttingAssignment(){return assignToGroups(settings.groups.filter(g=>g.cutting&&groupMembers(g).length));}
+// Settings load once at sign-in, so re-read the parts that decide who gets a task and its email
+async function refreshRecipients(){
+  try{const d=(await getDoc(settingsRef)).data()||{};['groups','emailUrl','sps'].forEach(k=>{if(d[k]!==undefined)settings[k]=d[k];});}catch(e){console.error(e);}
 }
-function cuttingTask(orderDocId,o,assignees){
-  return{id:uid(),type:'cutting',orderDocId,title:'Enter cutting details',assignees,assignedTo:assignees.join(', ')||'Unassigned',createdBy:o.sp||'—',so:o.so,customer:o.customer,dueDate:o.ship||'',description:'',complete:false,added:Date.now(),completedAt:null};
+function cuttingTask(orderDocId,o){
+  return{id:uid(),type:'cutting',orderDocId,title:'Enter cutting details',...cuttingAssignment(),createdBy:o.sp||'—',so:o.so,customer:o.customer,dueDate:o.ship||'',description:'',complete:false,added:Date.now(),completedAt:null};
 }
+
+// EMAIL ALERTS
+// Returns a short note for the user. A task is already saved by now, so a failed email never blocks it.
+async function emailTask(t){
+  if(!t.assignees.length)return'No one was emailed: the task is unassigned.';
+  if(!settings.emailUrl)return'Email alerts are off.';
+  const to=t.assignees.map(i=>settings.sps.find(s=>s.init===i)?.email).filter(Boolean);
+  if(!to.length)return'No one was emailed: no email address on file.';
+  try{
+    // A plain-text body keeps this a simple request, which Apps Script needs
+    const r=await fetch(settings.emailUrl,{method:'POST',body:JSON.stringify({to,title:t.title,so:t.so,customer:t.customer,dueDate:t.dueDate?fmtDate(t.dueDate):'',from:t.createdBy,group:t.groups?.length?t.assignedTo:'',description:t.description})});
+    const res=await r.json();
+    if(!res.ok)throw new Error(res.error);
+    return`Emailed ${t.assignees.join(', ')}.`;
+  }catch(err){console.error(err);return'The email could not be sent: '+err.message;}
+}
+async function notifyTask(t){const note=await emailTask(t);toast(note,note.startsWith('Emailed')?undefined:'#92400E');}
 function openCuttingTasks(orderDocId){return tasks.filter(t=>t.type==='cutting'&&!t.complete&&(!orderDocId||t.orderDocId===orderDocId));}
 
 function syncCutLines(){
@@ -750,26 +786,66 @@ P.completeCuttingTask=async function(taskDocId){
   }catch(err){msg.textContent='Not completed, please try again. Error: '+err.message;console.error(err);}
   finally{btn.disabled=false;}
 };
-P.toggleCutAssignee=async function(init,on){
-  const msg=document.getElementById('cut-assignee-msg');
+
+// USER GROUPS
+async function changeGroups(change){
+  const msg=document.getElementById('group-msg');
   try{
-    const current=await refreshCutAssignees();
-    const next=on?[...new Set([...current,init])]:current.filter(i=>i!==init);
-    // Open cutting tasks follow the setting, so nothing is left with someone who no longer receives them
+    const groups=await runTransaction(db,async tx=>{
+      const next=change(structuredClone((await tx.get(settingsRef)).data()?.groups||settings.groups));
+      tx.set(settingsRef,{groups:next},{merge:true});
+      return next;
+    });
+    settings.groups=groups;
+    // Open tasks follow their group, so nothing is left with someone who has been taken out of it
     const batch=writeBatch(db);
-    batch.set(settingsRef,{cuttingAssignees:next},{merge:true});
-    openCuttingTasks().forEach(t=>batch.update(doc(db,'tasks',t.docId),{assignees:next,assignedTo:next.join(', ')||'Unassigned'}));
+    tasks.filter(t=>!t.complete&&(t.type==='cutting'||t.groups?.length)).forEach(t=>{
+      batch.update(doc(db,'tasks',t.docId),t.type==='cutting'?cuttingAssignment():assignToGroups(groups.filter(g=>t.groups.includes(g.id))));
+    });
     await batch.commit();
-    settings.cuttingAssignees=next;
     msg.style.color='#065F46';msg.textContent='Saved!';setTimeout(()=>{if(msg.textContent==='Saved!')msg.textContent='';},2000);
   }catch(err){msg.style.color='#991B1B';msg.textContent='Not saved: '+err.message;console.error(err);}
-  renderCutAssignees();
-};
-function renderCutAssignees(){
-  const el=document.getElementById('cut-assignee-list');if(!el)return;
-  const on=activeCutAssignees();
-  el.innerHTML=settings.sps.map(s=>`<label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;"><input type="checkbox" style="width:auto;accent-color:#0f3460;" ${on.includes(s.init)?'checked':''} onchange="P.toggleCutAssignee('${esc(s.init)}',this.checked)">${esc(s.init)}</label>`).join('');
+  populateDropdowns();
 }
+const editGroup=(id,fn)=>changeGroups(gs=>{const g=gs.find(g=>g.id===id);if(g)fn(g);return gs;});
+P.toggleGroupMember=(id,init,on)=>editGroup(id,g=>{g.members=g.members.filter(i=>i!==init);if(on)g.members.push(init);});
+P.toggleGroupCutting=(id,on)=>editGroup(id,g=>{g.cutting=on;});
+P.setGroupTypes=(id,v)=>editGroup(id,g=>{g.types=[...new Set(v.split(',').map(t=>t.trim()).filter(Boolean))];});
+P.renameGroup=(id,name)=>{name=name.trim();return name?editGroup(id,g=>{g.name=name;}):renderGroups();};
+P.removeGroup=(id)=>{if(confirm('Remove this group? Its open tasks will become unassigned.'))return changeGroups(gs=>gs.filter(g=>g.id!==id));};
+P.addGroup=async function(){
+  const el=document.getElementById('new-group'),name=el.value.trim();if(!name)return;
+  if(settings.groups.some(g=>g.name.toLowerCase()===name.toLowerCase())){toast('Already exists','#991B1B');return;}
+  el.value='';
+  await changeGroups(gs=>[...gs,{id:uid(),name,members:[],cutting:false,types:[]}]);
+};
+function renderGroups(){
+  const el=document.getElementById('group-list');if(!el)return;
+  const check=(on,call,label)=>`<label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;"><input type="checkbox" style="width:auto;accent-color:#0f3460;" ${on?'checked':''} onchange="${call}">${label}</label>`;
+  el.innerHTML=settings.groups.map(g=>`
+    <div class="group-row" style="border:1px solid #e5e5e5;border-radius:8px;padding:12px;margin-bottom:10px;">
+      <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+        <input value="${esc(g.name)}" aria-label="Group name" style="max-width:220px;font-weight:500;" onchange="P.renameGroup('${g.id}',this.value)">
+        ${check(g.cutting,`P.toggleGroupCutting('${g.id}',this.checked)`,'Gets cutting tasks')}
+        <button class="btn btn-danger" style="font-size:11px;padding:2px 8px;margin-left:auto;" onclick="P.removeGroup('${g.id}')">Remove</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px 18px;">${settings.sps.map(s=>check(g.members.includes(s.init),`P.toggleGroupMember('${g.id}','${esc(s.init)}',this.checked)`,esc(s.init))).join('')}</div>
+      <div style="margin-top:10px;"><label class="fl">Request types this group handles (separate with commas)</label><input value="${esc((g.types||[]).join(', '))}" aria-label="Request types" placeholder="Optional" onchange="P.setGroupTypes('${g.id}',this.value)"></div>
+    </div>`).join('')||'<div class="empty">No groups yet</div>';
+}
+P.saveEmailUrl=async function(){
+  const url=document.getElementById('email-url').value.trim(),msg=document.getElementById('email-msg');
+  msg.style.color='#991B1B';
+  if(url&&!/^https:\/\/script\.google\.com\/.+\/exec$/.test(url)){msg.textContent='That should start with https://script.google.com/ and end with /exec.';return;}
+  try{await setDoc(settingsRef,{emailUrl:url},{merge:true});settings.emailUrl=url;msg.style.color='#065F46';msg.textContent=url?'Saved! Email alerts are on.':'Email alerts are off.';}
+  catch(err){msg.textContent='Not saved: '+err.message;}
+};
+P.testEmail=async function(){
+  const init=document.getElementById('email-test-to').value,msg=document.getElementById('email-msg');
+  msg.style.color='#666';msg.textContent='Sending…';
+  const note=await emailTask({title:'Test alert, nothing to do',assignees:[init],createdBy:'Portal settings'});
+  msg.style.color=note.startsWith('Emailed')?'#065F46':'#991B1B';msg.textContent=note;
+};
 
 // ORDER ENTRY ROUTING
 function checkRouting(){
@@ -780,7 +856,7 @@ function checkRouting(){
   document.getElementById('banner-bt').style.display=via==='BT'?'block':'none';
   document.getElementById('banner-shipment').style.display=(via&&via!=='BT')?'block':'none';
   if(cutting==='Y'){
-    const to=activeCutAssignees();
+    const to=cuttingAssignment().assignees;
     document.getElementById('banner-cutting-to').textContent=to.length?`A task to enter the cutting details will go to ${to.join(', ')}.`:NO_CUT_ASSIGNEES;
   }
   const dswrap=document.getElementById('oe-dropship-wrap');
@@ -813,11 +889,12 @@ async function submitOrder(){
     added:Date.now(),
   };
   try{
-    const cutTo=cutting==='Y'?await refreshCutAssignees():[];
+    if(cutting==='Y')await refreshRecipients();
     const batch=writeBatch(db);
     const orderRef=doc(ordersRef);
     batch.set(orderRef,orderData);
-    if(cutting==='Y')batch.set(doc(tasksRef),cuttingTask(orderRef.id,orderData,cutTo));
+    const cutTask=cutting==='Y'?cuttingTask(orderRef.id,orderData):null;
+    if(cutTask)batch.set(doc(tasksRef),cutTask);
     // BT
     if(via==='BT'){
       const city=document.getElementById('oe-city').value.trim();
@@ -833,13 +910,14 @@ async function submitOrder(){
     }
     await batch.commit();
     let routeMsg=[];
-    if(cutting==='Y')routeMsg.push(cutTo.length?`→ cutting task for ${cutTo.join(', ')}`:'→ cutting task (unassigned: choose recipients in Settings)');
+    if(cutTask)routeMsg.push(cutTask.assignees.length?`→ cutting task for ${cutTask.assignedTo}`:'→ cutting task (unassigned: choose people in Settings)');
     if(via==='BT')routeMsg.push('→ BT calendar');
     if(via&&via!=='BT')routeMsg.push('→ shipments');
     msg.style.color='#065F46';
     msg.textContent=`✓ Order ${so} submitted${routeMsg.length?' — '+routeMsg.join(', '):''}`;
     clearOrderForm(true);
     toast(`Order ${so} submitted!`);
+    if(cutTask)notifyTask(cutTask);
     setTimeout(()=>msg.textContent='',4000);
   }catch(err){msg.style.color='#991B1B';msg.textContent='Error: '+err.message;console.error(err);}
 };
@@ -940,19 +1018,20 @@ P.saveEditOrder=async function(docId){
   const changes={customer:document.getElementById('eo-customer').value.trim(),sp:document.getElementById('eo-sp').value,entry:document.getElementById('eo-entry').value,ship:document.getElementById('eo-ship').value,via:document.getElementById('eo-via').value,weight:document.getElementById('eo-weight').value,lines:document.getElementById('eo-lines').value,risk:document.getElementById('eo-risk').value,cutting:document.getElementById('eo-cutting').value,estTime:document.getElementById('eo-time').value,comments:document.getElementById('eo-comments').value.trim()};
   const batch=writeBatch(db);
   const open=openCuttingTasks(docId);
-  let note='';
+  let note='',newTask=null;
   if(changes.cutting==='Y'&&o.cutting!=='Y'&&!open.length&&!(o.cutLines||[]).length){
-    const to=await refreshCutAssignees();
+    await refreshRecipients();
     changes.cuttingPending=true;
-    batch.set(doc(tasksRef),cuttingTask(docId,{...o,...changes},to));
-    note=to.length?` Cutting task sent to ${to.join(', ')}.`:' Cutting task is unassigned: choose recipients in Settings.';
+    newTask=cuttingTask(docId,{...o,...changes});
+    batch.set(doc(tasksRef),newTask);
+    note=newTask.assignees.length?` Cutting task sent to ${newTask.assignedTo}.`:' Cutting task is unassigned: choose people in Settings.';
   }else if(changes.cutting!=='Y'){
     changes.cuttingPending=false;
     open.forEach(t=>batch.delete(doc(db,'tasks',t.docId)));
   }else open.forEach(t=>batch.update(doc(db,'tasks',t.docId),{customer:changes.customer,dueDate:changes.ship}));
   batch.update(doc(db,'orders',docId),changes);
   try{await batch.commit();}catch(err){document.getElementById('eo-msg').textContent='Error: '+err.message;console.error(err);return;}
-  toast('Order updated!'+note);closeModal();
+  toast('Order updated!'+note);if(newTask)notifyTask(newTask);closeModal();
 };
 P.deleteOrder=async function(docId){if(!confirm('Delete this order?'))return;const batch=writeBatch(db);batch.delete(doc(db,'orders',docId));openCuttingTasks(docId).forEach(t=>batch.delete(doc(db,'tasks',t.docId)));await batch.commit();toast('Deleted','#991B1B');closeModal();};
 
@@ -1443,7 +1522,7 @@ P.renderTasks=function(){
   let vis=tasks.filter(t=>{
     if(filter==='open'&&t.complete)return false;
     if(filter==='complete'&&!t.complete)return false;
-    if(spF&&t.assignedTo!==spF&&!(t.assignees||[]).includes(spF))return false;
+    if(spF&&t.assignedTo!==spF&&!(t.assignees||[]).includes(spF)&&!(t.groups||[]).includes(spF))return false;
     if(search&&!`${t.title} ${t.assignedTo} ${t.createdBy} ${t.so||''} ${t.customer||''}`.toLowerCase().includes(search))return false;
     return true;
   });
@@ -1470,7 +1549,7 @@ P.renderTasks=function(){
         </div>
       </div>
       <div style="font-size:12px;color:#666;margin-top:8px;display:flex;flex-wrap:wrap;gap:12px;">
-        <span>📌 Assigned to: <strong>${t.assignedTo}</strong></span>
+        <span>📌 Assigned to: <strong>${esc(t.assignedTo)}</strong>${t.groups?.length?` (${esc((t.assignees||[]).join(', '))||'no members'})`:''}</span>
         <span>👤 From: ${t.createdBy}</span>
         ${t.customer?`<span>🏢 ${esc(t.customer)}</span>`:''}
         ${t.dueDate?`<span>📅 Due: ${fmtDate(t.dueDate)}</span>`:''}
@@ -1487,8 +1566,9 @@ function openNewTask(){
   const spOpts=settings.sps.map(s=>`<option value="${s.init}">${s.init}</option>`).join('');
   openModal('New Task',`
     <div class="form-grid">
+      <div class="s2"><label class="fl">Request type</label><select id="tk-type" onchange="P.pickTaskType(this)"><option value="">Other</option>${settings.groups.flatMap(g=>(g.types||[]).map(t=>`<option value="${esc(t)}" data-group="${g.id}">${esc(t)} (${esc(g.name)})</option>`)).join('')}</select></div>
       <div class="s2"><label class="fl">Task title / request</label><input id="tk-title" placeholder="e.g. Email paperwork to customer when order is ready"></div>
-      <div><label class="fl">Assign to</label><select id="tk-to"><option value="">Select...</option>${spOpts}</select></div>
+      <div><label class="fl">Assign to</label><select id="tk-to"><option value="">Select...</option><optgroup label="Groups">${settings.groups.map(g=>`<option value="group:${g.id}">${esc(g.name)}</option>`).join('')}</optgroup><optgroup label="People">${spOpts}</optgroup></select></div>
       <div><label class="fl">Created by</label><select id="tk-from"><option value="">Select...</option>${spOpts}</select></div>
       <div><label class="fl">Related SO # (optional)</label><input id="tk-so" placeholder="SO#"></div>
       <div><label class="fl">Due date (optional)</label><input type="date" id="tk-due"></div>
@@ -1497,14 +1577,24 @@ function openNewTask(){
     <div style="margin-top:14px;"><button class="btn btn-primary" onclick="P.saveTask()">Create & notify</button></div>
     <div id="tk-msg" style="font-size:12px;margin-top:8px;"></div>`);
 }
+// A request type fills in the title and sends the task to the group that handles it
+P.pickTaskType=function(sel){
+  const group=sel.selectedOptions[0].dataset.group;if(!group)return;
+  document.getElementById('tk-title').value=sel.value;
+  document.getElementById('tk-to').value='group:'+group;
+};
 P.saveTask=async function(){
   const title=document.getElementById('tk-title').value.trim();
   const to=document.getElementById('tk-to').value;
   const from=document.getElementById('tk-from').value;
   if(!title||!to||!from){document.getElementById('tk-msg').textContent='Title, Assign to, and Created by are required.';document.getElementById('tk-msg').style.color='#991B1B';return;}
-  await addDoc(tasksRef,{id:uid(),title,assignedTo:to,createdBy:from,so:document.getElementById('tk-so').value.trim(),dueDate:document.getElementById('tk-due').value,description:document.getElementById('tk-desc').value.trim(),complete:false,added:Date.now(),completedAt:null});
-  const spData=settings.sps.find(s=>s.init===to);
-  toast(`Task created! ${spData?'Notification sent to '+to:''}` );
+  await refreshRecipients();
+  const group=to.startsWith('group:')&&settings.groups.find(g=>'group:'+g.id===to);
+  if(to.startsWith('group:')&&!(group&&groupMembers(group).length)){document.getElementById('tk-msg').textContent='That group has no members yet. Add people in Settings → User groups.';document.getElementById('tk-msg').style.color='#991B1B';return;}
+  const task={id:uid(),title,...(group?assignToGroups([group]):{assignees:[to],assignedTo:to}),createdBy:from,so:document.getElementById('tk-so').value.trim(),dueDate:document.getElementById('tk-due').value,description:document.getElementById('tk-desc').value.trim(),complete:false,added:Date.now(),completedAt:null};
+  await addDoc(tasksRef,task);
+  toast('Task created!');
+  notifyTask(task);
   closeModal();
 };
 
@@ -1973,7 +2063,9 @@ function renderSettingsLists(){
       <input type="text" value="${s.email}" style="flex:1;" onchange="P.updateSPEmail(${i},this.value)">
       <button class="btn btn-danger" style="font-size:11px;padding:2px 8px;" onclick="P.removeSP(${i})">Remove</button>
     </div>`).join('');
-  renderCutAssignees();
+  renderGroups();
+  document.getElementById('email-url').value=settings.emailUrl||'';
+  document.getElementById('email-test-to').innerHTML=settings.sps.map(s=>`<option>${esc(s.init)}</option>`).join('');
   const builtin=['BT','UPS','FedEx','Common Carrier','Will Call'];
   document.getElementById('carrier-list').innerHTML=settings.carriers.map((c,i)=>`
     <div class="srow">
