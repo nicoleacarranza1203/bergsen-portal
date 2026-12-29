@@ -241,9 +241,8 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#0f3460;}
 
         <!-- CUTTING BANNER -->
         <div id="banner-cutting" class="banner cutting" style="display:none;">
-          <div style="font-weight:600;margin-bottom:10px;">⚙️ Cutting required — enter cut lines below</div>
-          <div id="cut-lines-wrap"></div>
-          <button class="btn" style="font-size:12px;padding:5px 12px;margin-top:8px;background:#fff;" onclick="P.addCutLine()">+ Add line</button>
+          <div style="font-weight:600;margin-bottom:4px;">⚙️ Cutting required — nothing more to enter here</div>
+          <div id="banner-cutting-to"></div>
         </div>
 
         <!-- BT BANNER -->
@@ -281,7 +280,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#0f3460;}
         <div class="form-card" style="text-align:center;padding:40px;">
           <div style="font-size:48px;margin-bottom:16px;">⚙️</div>
           <div style="font-size:16px;font-weight:600;margin-bottom:8px;">Saw Cutting Backlog</div>
-          <div style="font-size:13px;color:#666;margin-bottom:20px;">Auto-populated when orders are submitted with Cutting = Y</div>
+          <div style="font-size:13px;color:#666;margin-bottom:20px;">Orders appear here once their cutting details are completed in Tasks</div>
           <button class="btn btn-primary" onclick="window.open('https://nicoleacarranza1203.github.io/saw-backlog-app/','_blank')">Open Saw Cutting App ↗</button>
         </div>
       </div>
@@ -400,6 +399,12 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#0f3460;}
           <div id="sp-msg" style="font-size:12px;margin-top:6px;min-height:14px;"></div>
         </div>
         <div class="settings-sec">
+          <div class="settings-title">⚙️ Cutting task recipients</div>
+          <p style="font-size:12px;color:#666;margin-bottom:10px;">When an order is marked Cutting = Yes, a task to enter the cutting details goes to everyone checked here. Any one of them can complete it. To add someone new, add them under Salespersons & emails first.</p>
+          <div id="cut-assignee-list" style="display:flex;flex-wrap:wrap;gap:8px 18px;"></div>
+          <div id="cut-assignee-msg" style="font-size:12px;margin-top:8px;min-height:14px;"></div>
+        </div>
+        <div class="settings-sec">
           <div class="settings-title">Carriers / Via options</div>
           <div id="carrier-list"></div>
           <div style="display:flex;gap:8px;margin-top:10px;">
@@ -475,7 +480,16 @@ const shipmentsRef=collection(db,'shipments');
 const deliveriesRef=collection(db,'deliveries');
 const tasksRef=collection(db,'tasks');
 const settingsRef=doc(db,'settings','config');
-const sawJobsRef=collection(db,'jobs');// shared with saw app
+// The saw app keeps its queue in its own Firebase project, so cut lines are written there
+const sawApp=initializeApp({
+  apiKey:"AIzaSyDMmKyhemdTIp5syZQzRRbiTXyaWXUPHoc",
+  authDomain:"saw-cutting-backlog.firebaseapp.com",
+  projectId:"saw-cutting-backlog",
+  storageBucket:"saw-cutting-backlog.firebasestorage.app",
+  messagingSenderId:"726399374142",
+  appId:"1:726399374142:web:4def0b279e5c90c331126f"
+},'saw');
+const sawDb=getFirestore(sawApp);
 
 // STATE
 let orders=[],shipments=[],deliveries=[],tasks=[];
@@ -485,11 +499,12 @@ let settings={passwordHash:null,warehouseAddress:'',routeXLUser:'',routeXLPass:'
   {init:'MR',email:'mrim@bergsen.com'},{init:'IC',email:'israelc@bergsen.com'},
   {init:'HK',email:'hildak@bergsen.com'},{init:'DB',email:'desireeb@bergsen.com'},
   {init:'TS',email:'toms@bergsen.com'}
-],carriers:['BT','UPS','FedEx','Common Carrier','Will Call'],trucks:['Gus','JC','Sergio']};
+],cuttingAssignees:[],carriers:['BT','UPS','FedEx','Common Carrier','Will Call'],trucks:['Gus','JC','Sergio']};
 let calYear=new Date().getFullYear(),calMonth=new Date().getMonth();
 let cutLines=[],cutLineCounter=0;
 
 // HELPERS
+function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function uid(){return'o'+Date.now()+Math.floor(Math.random()*999);}
 function toast(msg,col='#065F46'){const t=document.createElement('div');t.className='toast';t.style.background=col;t.textContent=msg;document.body.appendChild(t);setTimeout(()=>t.remove(),3000);}
 function hashPass(p){let h=0;for(let i=0;i<p.length;i++){h=((h<<5)-h)+p.charCodeAt(i);h|=0;}return h.toString(36);}
@@ -501,7 +516,8 @@ function openModal(title,body){document.getElementById('modal-title').textConten
 function closeModal(){document.getElementById('modal-overlay').style.display='none';}
 
 // SAVE SETTINGS
-async function saveSettings(){try{await setDoc(settingsRef,settings);}catch(e){console.error(e);}}
+// Cutting recipients are saved only by toggleCutAssignee, so a tab with older settings can't undo them
+async function saveSettings(){try{const{cuttingAssignees,...rest}=settings;await setDoc(settingsRef,rest,{merge:true});}catch(e){console.error(e);}}
 
 // AUTH
 async function loadSettings(){try{const s=await getDoc(settingsRef);if(s.exists())settings={...settings,...s.data()};}catch(e){}}
@@ -602,7 +618,7 @@ function showPortal(){
   P.showPage('order-dashboard');
 }
 
-function renderAll(){P.renderOD();P.renderWarehouse();renderHomeMetrics();renderActivity();}
+function renderAll(){P.renderOD();P.renderTasks();P.renderWarehouse();renderHomeMetrics();renderActivity();}
 
 function populateDropdowns(){
   // SP selects
@@ -643,7 +659,23 @@ P.showPage=function(page){
   window.scrollTo(0,0);
 };
 
-// CUT LINES
+// CUTTING TASKS
+// Cutting = Y creates one task shared by the designated users. The order reaches the saw app only when the details are completed.
+const NO_CUT_ASSIGNEES='No one is set to receive cutting tasks yet. Choose people in Settings → Cutting task recipients.';
+function activeCutAssignees(){return(settings.cuttingAssignees||[]).filter(i=>settings.sps.some(s=>s.init===i));}
+// Settings load once at sign-in, so re-read the recipients in case they changed since
+async function refreshCutAssignees(){
+  try{const s=await getDoc(settingsRef);if(s.exists())settings.cuttingAssignees=s.data().cuttingAssignees||[];}catch(e){console.error(e);}
+  return activeCutAssignees();
+}
+function cuttingTask(orderDocId,o,assignees){
+  return{id:uid(),type:'cutting',orderDocId,title:'Enter cutting details',assignees,assignedTo:assignees.join(', ')||'Unassigned',createdBy:o.sp||'—',so:o.so,customer:o.customer,dueDate:o.ship||'',description:'',complete:false,added:Date.now(),completedAt:null};
+}
+function openCuttingTasks(orderDocId){return tasks.filter(t=>t.type==='cutting'&&!t.complete&&(!orderDocId||t.orderDocId===orderDocId));}
+
+function syncCutLines(){
+  cutLines.forEach(l=>['part','qty','length','time'].forEach(k=>{const el=document.getElementById(`cl-${k}-${l.id}`);if(el)l[k]=el.value.trim();}));
+}
 function renderCutLines(){
   const wrap=document.getElementById('cut-lines-wrap');
   if(!wrap)return;
@@ -653,17 +685,91 @@ function renderCutLines(){
         <span style="font-size:12px;font-weight:600;color:#1E40AF;">Line ${i+1}</span>
         ${cutLines.length>1?`<button onclick="P.removeCutLine(${l.id})" style="font-size:11px;padding:2px 8px;border:1px solid #FECACA;color:#991B1B;background:none;border-radius:4px;cursor:pointer;">Remove</button>`:''}
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:6px 10px;">
-        <div><label class="fl">Part #</label><input id="cl-part-${l.id}" value="${l.part||''}" placeholder="Part number"></div>
-        <div><label class="fl">Piece Count</label><input type="number" id="cl-qty-${l.id}" value="${l.qty||''}" placeholder="pcs" min="1"></div>
-        <div><label class="fl">Length</label><input id="cl-length-${l.id}" value="${l.length||''}" placeholder='e.g. 24"'></div>
-        <div><label class="fl">Est. Time (min)</label><input type="number" id="cl-time-${l.id}" value="${l.time||''}" placeholder="min"></div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:6px 10px;">
+        <div><label class="fl">Part #</label><input id="cl-part-${l.id}" value="${esc(l.part)}" placeholder="Part number"></div>
+        <div><label class="fl">Piece Count</label><input type="number" id="cl-qty-${l.id}" value="${esc(l.qty)}" placeholder="pcs" min="1"></div>
+        <div><label class="fl">Length</label><input id="cl-length-${l.id}" value="${esc(l.length)}" placeholder='e.g. 24"'></div>
+        <div><label class="fl">Est. Time (min)</label><input type="number" id="cl-time-${l.id}" value="${esc(l.time)}" placeholder="Optional" min="0"></div>
       </div>
     </div>`).join('');
 }
-P.addCutLine=function(){cutLineCounter++;cutLines.push({id:cutLineCounter,part:'',qty:'',length:'',time:''});renderCutLines();};
-P.removeCutLine=function(id){cutLines=cutLines.filter(l=>l.id!==id);renderCutLines();};
-function collectCutLines(){return cutLines.map((l,i)=>({lineNum:i+1,part:document.getElementById('cl-part-'+l.id)?.value.trim()||'',qty:document.getElementById('cl-qty-'+l.id)?.value||'',length:document.getElementById('cl-length-'+l.id)?.value.trim()||'',time:Number(document.getElementById('cl-time-'+l.id)?.value)||0}));}
+P.addCutLine=function(){syncCutLines();cutLineCounter++;cutLines.push({id:cutLineCounter,part:'',qty:'',length:'',time:''});renderCutLines();};
+P.removeCutLine=function(id){syncCutLines();cutLines=cutLines.filter(l=>l.id!==id);renderCutLines();};
+
+P.openCuttingTask=function(taskDocId){
+  const t=tasks.find(t=>t.docId===taskDocId);if(!t)return;
+  const o=orders.find(o=>o.docId===t.orderDocId);
+  if(!o){toast('This order no longer exists','#991B1B');return;}
+  openModal('Cutting details — '+o.so,`
+    <div style="font-size:12px;color:#666;margin-bottom:12px;display:flex;flex-wrap:wrap;gap:4px 14px;">
+      <span>Customer: <strong>${esc(o.customer)}</strong></span><span>SP: ${esc(o.sp)}</span><span>Ship: ${fmtDate(o.ship)}</span><span>Via: ${esc(o.via||'—')}</span><span>Item lines: ${esc(o.lines||'—')}</span>
+      ${o.comments?`<span style="flex-basis:100%;">Comments: ${esc(o.comments)}</span>`:''}
+    </div>
+    <div id="cut-lines-wrap"></div>
+    <button class="btn" style="font-size:12px;padding:5px 12px;" onclick="P.addCutLine()">+ Add line</button>
+    <div style="margin-top:16px;"><button class="btn btn-primary" id="cut-send-btn" onclick="P.completeCuttingTask('${taskDocId}')">Complete & send to saw dashboard</button></div>
+    <div id="cut-msg" style="font-size:12px;margin-top:8px;min-height:16px;color:#991B1B;"></div>`);
+  cutLines=[];cutLineCounter=0;P.addCutLine();
+};
+P.completeCuttingTask=async function(taskDocId){
+  const msg=document.getElementById('cut-msg'),btn=document.getElementById('cut-send-btn');
+  syncCutLines();
+  const bad=cutLines.findIndex(l=>!l.part||!(Number(l.qty)>0)||!l.length);
+  if(bad>=0){msg.textContent=`Line ${bad+1} needs a part #, piece count, and length.`;return;}
+  const lines=cutLines.map((l,i)=>({lineNum:i+1,part:l.part,qty:l.qty,length:l.length,time:Number(l.time)||0}));
+  btn.disabled=true;msg.textContent='';
+  try{
+    const taskRef=doc(db,'tasks',taskDocId);
+    const t=(await getDoc(taskRef)).data();
+    if(!t||t.complete){toast('Someone already completed this task','#991B1B');closeModal();return;}
+    const orderRef=doc(db,'orders',t.orderDocId);
+    const o=(await getDoc(orderRef)).data();
+    if(!o||o.cutting!=='Y'){toast('This order no longer needs cutting','#991B1B');closeModal();return;}
+    const now=Date.now();
+    const sawBatch=writeBatch(sawDb);
+    lines.forEach((l,i)=>{
+      // Fixed ids: retrying after a failure overwrites these lines instead of duplicating them
+      sawBatch.set(doc(sawDb,'jobs',`portal-${t.orderDocId}-${l.lineNum}`),{
+        id:uid(),orderKey:o.so,order:o.so,customer:o.customer,
+        material:l.part,partNumber:l.part,length:l.length,
+        qty:l.qty,time:l.time,
+        due:o.ship||'',notes:o.comments||'',via:o.via||'',
+        rush:o.risk==='High',risk:o.risk||'',
+        salesperson:o.sp||'',operator:'',saw:'Unassigned',
+        lineNum:l.lineNum,totalLines:lines.length,isMultiLine:lines.length>1,
+        pct:0,status:'queued',timerRunning:false,timerElapsed:0,timerStart:null,actualTime:null,
+        added:now+(i*10),completedAt:null,
+      });
+    });
+    await sawBatch.commit();
+    const batch=writeBatch(db);
+    batch.update(orderRef,{cutLines:lines,estTime:lines.reduce((a,l)=>a+l.time,0)||'',cuttingPending:false});
+    batch.update(taskRef,{complete:true,completedAt:now});
+    await batch.commit();
+    toast(`Order ${o.so} sent to the saw dashboard!`);closeModal();
+  }catch(err){msg.textContent='Not completed, please try again. Error: '+err.message;console.error(err);}
+  finally{btn.disabled=false;}
+};
+P.toggleCutAssignee=async function(init,on){
+  const msg=document.getElementById('cut-assignee-msg');
+  try{
+    const current=await refreshCutAssignees();
+    const next=on?[...new Set([...current,init])]:current.filter(i=>i!==init);
+    // Open cutting tasks follow the setting, so nothing is left with someone who no longer receives them
+    const batch=writeBatch(db);
+    batch.set(settingsRef,{cuttingAssignees:next},{merge:true});
+    openCuttingTasks().forEach(t=>batch.update(doc(db,'tasks',t.docId),{assignees:next,assignedTo:next.join(', ')||'Unassigned'}));
+    await batch.commit();
+    settings.cuttingAssignees=next;
+    msg.style.color='#065F46';msg.textContent='Saved!';setTimeout(()=>{if(msg.textContent==='Saved!')msg.textContent='';},2000);
+  }catch(err){msg.style.color='#991B1B';msg.textContent='Not saved: '+err.message;console.error(err);}
+  renderCutAssignees();
+};
+function renderCutAssignees(){
+  const el=document.getElementById('cut-assignee-list');if(!el)return;
+  const on=activeCutAssignees();
+  el.innerHTML=settings.sps.map(s=>`<label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;"><input type="checkbox" style="width:auto;accent-color:#0f3460;" ${on.includes(s.init)?'checked':''} onchange="P.toggleCutAssignee('${esc(s.init)}',this.checked)">${esc(s.init)}</label>`).join('');
+}
 
 // ORDER ENTRY ROUTING
 function checkRouting(){
@@ -673,8 +779,10 @@ function checkRouting(){
   document.getElementById('banner-cutting').style.display=cutting==='Y'?'block':'none';
   document.getElementById('banner-bt').style.display=via==='BT'?'block':'none';
   document.getElementById('banner-shipment').style.display=(via&&via!=='BT')?'block':'none';
-  if(cutting==='Y'&&cutLines.length===0)P.addCutLine();
-  if(cutting!=='Y'){cutLines=[];cutLineCounter=0;renderCutLines();}
+  if(cutting==='Y'){
+    const to=activeCutAssignees();
+    document.getElementById('banner-cutting-to').textContent=to.length?`A task to enter the cutting details will go to ${to.join(', ')}.`:NO_CUT_ASSIGNEES;
+  }
   const dswrap=document.getElementById('oe-dropship-wrap');
   if(dswrap)dswrap.style.display=ds==='Yes'?'block':'none';
 }
@@ -690,8 +798,6 @@ async function submitOrder(){
   const via=document.getElementById('oe-via').value;
   const cutting=document.getElementById('oe-cutting').value;
   const shipDate=document.getElementById('oe-ship').value;
-  const lines=cutting==='Y'?collectCutLines():[];
-  const totalTime=lines.reduce((a,l)=>a+l.time,0);
   const orderData={
     id:uid(),so,customer,sp,
     risk:document.getElementById('oe-risk').value,
@@ -700,15 +806,18 @@ async function submitOrder(){
     po:document.getElementById('oe-po').value.trim(),
     weight:document.getElementById('oe-weight').value,
     lines:document.getElementById('oe-lines').value,
-    cutting,estTime:totalTime||'',cutLines:lines,
+    cutting,estTime:'',cutLines:[],cuttingPending:cutting==='Y',
     comments:document.getElementById('oe-comments').value.trim(),
     status:'Entered',archived:false,routed:false,
     front:'',routed12:'',routedBack:'',assigned:'',
     added:Date.now(),
   };
   try{
+    const cutTo=cutting==='Y'?await refreshCutAssignees():[];
     const batch=writeBatch(db);
-    batch.set(doc(ordersRef),orderData);
+    const orderRef=doc(ordersRef);
+    batch.set(orderRef,orderData);
+    if(cutting==='Y')batch.set(doc(tasksRef),cuttingTask(orderRef.id,orderData,cutTo));
     // BT
     if(via==='BT'){
       const city=document.getElementById('oe-city').value.trim();
@@ -723,28 +832,8 @@ async function submitOrder(){
       batch.set(doc(shipmentsRef),{id:uid(),so,customer,sp,carrier:via,city:'',po:orderData.po,weight:orderData.weight,estShipDate:shipDate||'',staged:false,pickedUp:false,comments:orderData.comments,added:Date.now(),archived:false});
     }
     await batch.commit();
-    // Push cut lines to saw app
-    if(cutting==='Y'&&lines.length>0){
-      const sawBatch=writeBatch(db);
-      const now=Date.now();
-      lines.forEach((l,i)=>{
-        sawBatch.set(doc(sawJobsRef),{
-          id:uid(),orderKey:so,order:so,customer,
-          material:l.part,// part# maps to material field for backward compat
-          partNumber:l.part,length:l.length,
-          qty:l.qty,time:l.time,
-          due:shipDate||'',notes:orderData.comments,
-          rush:orderData.risk==='High',risk:orderData.risk,
-          salesperson:sp,operator:'',saw:'Unassigned',
-          lineNum:l.lineNum,totalLines:lines.length,isMultiLine:lines.length>1,
-          pct:0,status:'queued',timerRunning:false,timerElapsed:0,timerStart:null,actualTime:null,
-          added:now+(i*10),completedAt:null,
-        });
-      });
-      await sawBatch.commit();
-    }
     let routeMsg=[];
-    if(cutting==='Y')routeMsg.push(`${lines.length} cut line${lines.length>1?'s':''} → saw queue`);
+    if(cutting==='Y')routeMsg.push(cutTo.length?`→ cutting task for ${cutTo.join(', ')}`:'→ cutting task (unassigned: choose recipients in Settings)');
     if(via==='BT')routeMsg.push('→ BT calendar');
     if(via&&via!=='BT')routeMsg.push('→ shipments');
     msg.style.color='#065F46';
@@ -763,7 +852,6 @@ function clearOrderForm(keepMsg){
   document.getElementById('oe-dropship').value='No';
   ['banner-cutting','banner-bt','banner-shipment'].forEach(id=>document.getElementById(id).style.display='none');
   const dswrap=document.getElementById('oe-dropship-wrap');if(dswrap)dswrap.style.display='none';
-  cutLines=[];cutLineCounter=0;renderCutLines();
   if(!keepMsg)document.getElementById('oe-msg').textContent='';
 }
 
@@ -797,7 +885,7 @@ P.renderOD=function(){
       <td style="text-align:right;">${o.weight?Number(o.weight).toLocaleString():'—'}</td>
       <td style="text-align:center;">${o.lines||'—'}</td>
       <td>${riskBadge(o.risk)}</td>
-      <td><span class="badge ${o.cutting==='Y'?'b-orange':'b-gray'}">${o.cutting||'—'}</span></td>
+      <td><span class="badge ${o.cutting==='Y'?'b-orange':'b-gray'}">${o.cutting||'—'}</span>${o.cutting==='Y'&&o.cuttingPending?'<div style="font-size:10px;color:#C2410C;white-space:nowrap;">Needs details</div>':''}</td>
       <td>${o.routed?'<span class="badge b-green">✓ Routed</span>':'<span class="badge b-yellow">Pending</span>'}</td>
       <td style="text-align:center;">${o.assigned||'—'}</td>
       <td style="text-align:center;">${o.front||'—'}</td>
@@ -848,10 +936,25 @@ P.editOrder=function(docId){
   `);
 };
 P.saveEditOrder=async function(docId){
-  await updateDoc(doc(db,'orders',docId),{customer:document.getElementById('eo-customer').value.trim(),sp:document.getElementById('eo-sp').value,entry:document.getElementById('eo-entry').value,ship:document.getElementById('eo-ship').value,via:document.getElementById('eo-via').value,weight:document.getElementById('eo-weight').value,lines:document.getElementById('eo-lines').value,risk:document.getElementById('eo-risk').value,cutting:document.getElementById('eo-cutting').value,estTime:document.getElementById('eo-time').value,comments:document.getElementById('eo-comments').value.trim()});
-  toast('Order updated!');closeModal();
+  const o=orders.find(o=>o.docId===docId);if(!o)return;
+  const changes={customer:document.getElementById('eo-customer').value.trim(),sp:document.getElementById('eo-sp').value,entry:document.getElementById('eo-entry').value,ship:document.getElementById('eo-ship').value,via:document.getElementById('eo-via').value,weight:document.getElementById('eo-weight').value,lines:document.getElementById('eo-lines').value,risk:document.getElementById('eo-risk').value,cutting:document.getElementById('eo-cutting').value,estTime:document.getElementById('eo-time').value,comments:document.getElementById('eo-comments').value.trim()};
+  const batch=writeBatch(db);
+  const open=openCuttingTasks(docId);
+  let note='';
+  if(changes.cutting==='Y'&&o.cutting!=='Y'&&!open.length&&!(o.cutLines||[]).length){
+    const to=await refreshCutAssignees();
+    changes.cuttingPending=true;
+    batch.set(doc(tasksRef),cuttingTask(docId,{...o,...changes},to));
+    note=to.length?` Cutting task sent to ${to.join(', ')}.`:' Cutting task is unassigned: choose recipients in Settings.';
+  }else if(changes.cutting!=='Y'){
+    changes.cuttingPending=false;
+    open.forEach(t=>batch.delete(doc(db,'tasks',t.docId)));
+  }else open.forEach(t=>batch.update(doc(db,'tasks',t.docId),{customer:changes.customer,dueDate:changes.ship}));
+  batch.update(doc(db,'orders',docId),changes);
+  try{await batch.commit();}catch(err){document.getElementById('eo-msg').textContent='Error: '+err.message;console.error(err);return;}
+  toast('Order updated!'+note);closeModal();
 };
-P.deleteOrder=async function(docId){if(!confirm('Delete this order?'))return;await deleteDoc(doc(db,'orders',docId));toast('Deleted','#991B1B');closeModal();};
+P.deleteOrder=async function(docId){if(!confirm('Delete this order?'))return;const batch=writeBatch(db);batch.delete(doc(db,'orders',docId));openCuttingTasks(docId).forEach(t=>batch.delete(doc(db,'tasks',t.docId)));await batch.commit();toast('Deleted','#991B1B');closeModal();};
 
 // WAREHOUSE ROUTING
 P.renderWarehouse=function(){
@@ -1340,8 +1443,8 @@ P.renderTasks=function(){
   let vis=tasks.filter(t=>{
     if(filter==='open'&&t.complete)return false;
     if(filter==='complete'&&!t.complete)return false;
-    if(spF&&t.assignedTo!==spF)return false;
-    if(search&&!`${t.title} ${t.assignedTo} ${t.createdBy} ${t.so||''}`.toLowerCase().includes(search))return false;
+    if(spF&&t.assignedTo!==spF&&!(t.assignees||[]).includes(spF))return false;
+    if(search&&!`${t.title} ${t.assignedTo} ${t.createdBy} ${t.so||''} ${t.customer||''}`.toLowerCase().includes(search))return false;
     return true;
   });
   const el=document.getElementById('tasks-list');if(!el)return;
@@ -1349,6 +1452,8 @@ P.renderTasks=function(){
   const now=Date.now();
   el.innerHTML=vis.map(t=>{
     const overdue=!t.complete&&t.dueDate&&new Date(t.dueDate+'T00:00:00')<new Date(new Date().toDateString());
+    // An open cutting task ends by entering the details, or by changing or deleting its order
+    const cutOpen=t.type==='cutting'&&!t.complete&&orders.some(o=>o.docId===t.orderDocId);
     const cls=t.complete?'complete':overdue?'overdue':'pending';
     return `<div class="task-card ${cls}">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:8px;">
@@ -1359,13 +1464,15 @@ P.renderTasks=function(){
           ${t.complete?'<span class="badge b-green" style="margin-left:6px;">Complete</span>':''}
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          ${!t.complete?`<button class="btn btn-success" style="font-size:11px;padding:3px 8px;" onclick="P.completeTask('${t.docId}')">✓ Mark Complete</button>`:''}
-          <button class="btn btn-danger" style="font-size:11px;padding:3px 8px;" onclick="P.deleteTask('${t.docId}')">Delete</button>
+          ${cutOpen?`<button class="btn btn-primary" style="font-size:11px;padding:3px 8px;" onclick="P.openCuttingTask('${t.docId}')">⚙️ Enter details</button>`:''}
+          ${!t.complete&&t.type!=='cutting'?`<button class="btn btn-success" style="font-size:11px;padding:3px 8px;" onclick="P.completeTask('${t.docId}')">✓ Mark Complete</button>`:''}
+          ${cutOpen?'':`<button class="btn btn-danger" style="font-size:11px;padding:3px 8px;" onclick="P.deleteTask('${t.docId}')">Delete</button>`}
         </div>
       </div>
       <div style="font-size:12px;color:#666;margin-top:8px;display:flex;flex-wrap:wrap;gap:12px;">
         <span>📌 Assigned to: <strong>${t.assignedTo}</strong></span>
         <span>👤 From: ${t.createdBy}</span>
+        ${t.customer?`<span>🏢 ${esc(t.customer)}</span>`:''}
         ${t.dueDate?`<span>📅 Due: ${fmtDate(t.dueDate)}</span>`:''}
         <span style="color:#aaa;">Created: ${t.added?new Date(t.added).toLocaleDateString([],{month:'numeric',day:'numeric',year:'2-digit'}):''}</span>
       </div>
@@ -1866,6 +1973,7 @@ function renderSettingsLists(){
       <input type="text" value="${s.email}" style="flex:1;" onchange="P.updateSPEmail(${i},this.value)">
       <button class="btn btn-danger" style="font-size:11px;padding:2px 8px;" onclick="P.removeSP(${i})">Remove</button>
     </div>`).join('');
+  renderCutAssignees();
   const builtin=['BT','UPS','FedEx','Common Carrier','Will Call'];
   document.getElementById('carrier-list').innerHTML=settings.carriers.map((c,i)=>`
     <div class="srow">
