@@ -419,6 +419,11 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#0f3460;}
             <select id="email-test-to" style="width:auto;"></select>
             <button class="btn" onclick="P.testEmail()">Send test</button>
           </div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:14px;font-size:13px;">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="rem-on" style="width:auto;accent-color:#0f3460;" onchange="P.saveReminders()">Remind people about open tasks every 30 minutes, Monday to Friday, from</label>
+            <input type="time" id="rem-start" aria-label="Reminders start" style="width:auto;" onchange="P.saveReminders()"> to
+            <input type="time" id="rem-end" aria-label="Reminders end" style="width:auto;" onchange="P.saveReminders()">
+          </div>
           <div id="email-msg" style="font-size:12px;margin-top:8px;min-height:14px;"></div>
         </div>
         <div class="settings-sec">
@@ -516,7 +521,7 @@ let settings={passwordHash:null,warehouseAddress:'',routeXLUser:'',routeXLPass:'
   {init:'MR',email:'mrim@bergsen.com'},{init:'IC',email:'israelc@bergsen.com'},
   {init:'HK',email:'hildak@bergsen.com'},{init:'DB',email:'desireeb@bergsen.com'},
   {init:'TS',email:'toms@bergsen.com'}
-],emailUrl:'',groups:[{id:'sales-ops',name:'Sales Operations',members:[],cutting:true,types:[]},{id:'admin',name:'Admin',members:[],cutting:false,types:['Customer paperwork','Invoice needed']}],carriers:['BT','UPS','FedEx','Common Carrier','Will Call'],trucks:['Gus','JC','Sergio']};
+],emailUrl:'',reminders:{on:true,start:'08:00',end:'17:00'},groups:[{id:'sales-ops',name:'Sales Operations',members:[],cutting:true,types:[]},{id:'admin',name:'Admin',members:[],cutting:false,types:['Customer paperwork','Invoice needed']}],carriers:['BT','UPS','FedEx','Common Carrier','Will Call'],trucks:['Gus','JC','Sergio']};
 let calYear=new Date().getFullYear(),calMonth=new Date().getMonth();
 let cutLines=[],cutLineCounter=0;
 
@@ -533,8 +538,8 @@ function openModal(title,body){document.getElementById('modal-title').textConten
 function closeModal(){document.getElementById('modal-overlay').style.display='none';}
 
 // SAVE SETTINGS
-// Groups and the email URL are saved on their own, so a tab with older settings can't undo them
-async function saveSettings(){try{const{groups,emailUrl,...rest}=settings;await setDoc(settingsRef,rest,{merge:true});}catch(e){console.error(e);}}
+// Groups and the email settings are saved on their own, so a tab with older settings can't undo them
+async function saveSettings(){try{const{groups,emailUrl,reminders,...rest}=settings;await setDoc(settingsRef,rest,{merge:true});}catch(e){console.error(e);}}
 
 // AUTH
 async function loadSettings(){try{const s=await getDoc(settingsRef);if(s.exists())settings={...settings,...s.data()};}catch(e){}}
@@ -838,6 +843,14 @@ P.saveEmailUrl=async function(){
   msg.style.color='#991B1B';
   if(url&&!/^https:\/\/script\.google\.com\/.+\/exec$/.test(url)){msg.textContent='That should start with https://script.google.com/ and end with /exec.';return;}
   try{await setDoc(settingsRef,{emailUrl:url},{merge:true});settings.emailUrl=url;msg.style.color='#065F46';msg.textContent=url?'Saved! Email alerts are on.':'Email alerts are off.';}
+  catch(err){msg.textContent='Not saved: '+err.message;}
+};
+// The email script reads these, so changes apply without touching the script
+P.saveReminders=async function(){
+  const msg=document.getElementById('email-msg'),reminders={on:document.getElementById('rem-on').checked,start:document.getElementById('rem-start').value,end:document.getElementById('rem-end').value};
+  msg.style.color='#991B1B';
+  if(!reminders.start||!reminders.end||reminders.start>=reminders.end){msg.textContent='Reminder hours need a start time before the end time.';return;}
+  try{await setDoc(settingsRef,{reminders},{merge:true});settings.reminders=reminders;msg.style.color='#065F46';msg.textContent=reminders.on?'Reminder hours saved!':'Reminders are off.';}
   catch(err){msg.textContent='Not saved: '+err.message;}
 };
 P.testEmail=async function(){
@@ -2065,6 +2078,9 @@ function renderSettingsLists(){
     </div>`).join('');
   renderGroups();
   document.getElementById('email-url').value=settings.emailUrl||'';
+  document.getElementById('rem-on').checked=settings.reminders.on;
+  document.getElementById('rem-start').value=settings.reminders.start;
+  document.getElementById('rem-end').value=settings.reminders.end;
   document.getElementById('email-test-to').innerHTML=settings.sps.map(s=>`<option>${esc(s.init)}</option>`).join('');
   const builtin=['BT','UPS','FedEx','Common Carrier','Will Call'];
   document.getElementById('carrier-list').innerHTML=settings.carriers.map((c,i)=>`
